@@ -24,7 +24,6 @@ async fn settings_with_insert_block_size() {
         .url(&ctx.http_url)
         .username("default")
         .password(&ctx.password)
-        .database("default")
         .settings(settings)
         .build();
 

@@ -33,12 +33,11 @@ pub struct ChConfig {
     #[serde(default)]
     pub password: String,
 
-    /// Default database to use.
-    #[builder(into, default = "default")]
-    #[serde(default = "default_database")]
-    pub database: String,
-
-    /// Additional ClickHouse settings passed as URL query parameters.
+    /// ClickHouse settings passed as URL query parameters.
+    ///
+    /// The `database` setting selects the default database, e.g.
+    /// `?database=system`. Each entry (including `database`) is appended to
+    /// every request URL as-is.
     #[builder(default)]
     #[serde(default)]
     pub settings: ChSettings,
@@ -91,7 +90,6 @@ impl Default for ChConfig {
             url: default_url(),
             username: default_username(),
             password: String::new(),
-            database: default_database(),
             settings: ChSettings::default(),
             compression: crate::types::CompressionMethod::default(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -109,10 +107,6 @@ fn default_url() -> String {
 }
 
 fn default_username() -> String {
-    "default".to_owned()
-}
-
-fn default_database() -> String {
     "default".to_owned()
 }
 
@@ -144,10 +138,15 @@ impl ChConfig {
     /// Parse a `ChConfig` from a ClickHouse-style connection URL.
     ///
     /// The URL format is:
-    /// `http[s]://[user[:password]@]host[:port][/database][?setting1=value1&...]`
+    /// `http[s]://[user[:password]@]host[:port][/path][?setting1=value1&...]`
     ///
-    /// Username defaults to `"default"`, database defaults to `"default"`,
-    /// and query-string entries become `ChSettings`.
+    /// The path is passed through untouched — it allows hosting the
+    /// ClickHouse endpoint behind a reverse proxy on a non-root prefix. It is
+    /// **not** interpreted as a database name; use the `database` query
+    /// parameter for that, e.g. `http://localhost:8123/?database=system`.
+    ///
+    /// Username defaults to `"default"` and every query-string entry,
+    /// including `database`, becomes a `ChSettings` entry passed as-is.
     pub fn from_url(url: &str) -> ChResult<Self> {
         let u = url::Url::parse(url)?;
 
@@ -167,13 +166,6 @@ impl ChConfig {
 
         let password = u.password().unwrap_or("");
 
-        let database = u.path().trim_start_matches('/');
-        let database = if database.is_empty() {
-            "default"
-        } else {
-            database
-        };
-
         let settings: ChSettings = u
             .query_pairs()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -183,7 +175,6 @@ impl ChConfig {
             .url(url.to_owned())
             .username(username.to_owned())
             .password(password.to_owned())
-            .database(database.to_owned())
             .settings(settings)
             .build())
     }
@@ -196,10 +187,11 @@ mod tests {
     #[test]
     fn from_url_full() {
         let config =
-            ChConfig::from_url("http://admin:secret@host:8443/mydb?max_threads=4").unwrap();
+            ChConfig::from_url("http://admin:secret@host:8443/?database=mydb&max_threads=4")
+                .unwrap();
         assert_eq!(config.username, "admin");
         assert_eq!(config.password, "secret");
-        assert_eq!(config.database, "mydb");
+        assert_eq!(config.settings.0.get("database").unwrap(), "mydb");
         assert_eq!(config.settings.0.get("max_threads").unwrap(), "4");
     }
 
@@ -208,15 +200,22 @@ mod tests {
         let config = ChConfig::from_url("http://localhost:8123").unwrap();
         assert_eq!(config.username, "default");
         assert_eq!(config.password, "");
-        assert_eq!(config.database, "default");
+        assert_eq!(config.url, "http://localhost:8123");
         assert!(config.settings.is_empty());
     }
 
     #[test]
-    fn from_url_no_auth() {
-        let config = ChConfig::from_url("http://chost:8123/somedb").unwrap();
+    fn from_url_database_setting() {
+        let config = ChConfig::from_url("http://chost:8123/?database=somedb").unwrap();
         assert_eq!(config.username, "default");
-        assert_eq!(config.database, "somedb");
+        assert_eq!(config.settings.0.get("database").unwrap(), "somedb");
+    }
+
+    #[test]
+    fn from_url_path_is_not_database() {
+        let config = ChConfig::from_url("http://proxy:8080/clickhouse?database=system").unwrap();
+        assert_eq!(config.url, "http://proxy:8080/clickhouse?database=system");
+        assert_eq!(config.settings.0.get("database").unwrap(), "system");
     }
 
     #[test]
@@ -228,7 +227,8 @@ mod tests {
     #[test]
     fn from_url_empty_path() {
         let config = ChConfig::from_url("http://host:8123/").unwrap();
-        assert_eq!(config.database, "default");
+        assert_eq!(config.url, "http://host:8123/");
+        assert!(config.settings.is_empty());
     }
 
     #[test]
@@ -245,23 +245,24 @@ mod tests {
             .url("https://secure:8443")
             .username("admin")
             .password("s3cret")
-            .database("analytics")
+            .settings(vec![("database".to_string(), "analytics".to_string())].into())
             .timeout_ms(60_000)
             .retry_max_retries(5)
             .build();
         assert_eq!(config.url, "https://secure:8443");
-        assert_eq!(config.database, "analytics");
+        assert_eq!(config.settings.0.get("database").unwrap(), "analytics");
         assert_eq!(config.retry_max_retries, 5);
     }
 
     #[test]
     fn serde_roundtrip() {
-        let config = ChConfig::from_url("http://u:p@h:8123/db?k=v").unwrap();
+        let config = ChConfig::from_url("http://u:p@h:8123/?database=db&k=v").unwrap();
         let json = serde_json::to_string(&config).unwrap();
         let deserialized: ChConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.url, config.url);
         assert_eq!(deserialized.username, config.username);
         assert_eq!(deserialized.settings.0.get("k").unwrap(), "v");
+        assert_eq!(deserialized.settings.0.get("database").unwrap(), "db");
     }
 
     #[test]

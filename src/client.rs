@@ -92,8 +92,11 @@ impl HttpClient {
             "https" => 8443,
             _ => 8123,
         });
+        let path = u.path();
 
-        let base_url = format!("{}://{}:{}", scheme, host, port);
+        // Preserve the path: it allows hosting ClickHouse behind a reverse
+        // proxy on a non-root prefix (e.g. `/clickhouse`).
+        let base_url = format!("{}://{}:{}{}", scheme, host, port, path);
 
         let retry_policy = ExponentialBackoff::builder()
             .retry_bounds(
@@ -160,10 +163,6 @@ impl HttpClient {
                 reqwest::header::HeaderValue::from_str(&self.config.password).unwrap(),
             );
         }
-        headers.insert(
-            "X-ClickHouse-Database",
-            reqwest::header::HeaderValue::from_str(&self.config.database).unwrap(),
-        );
         headers
     }
 
@@ -441,6 +440,30 @@ mod tests {
         let id = Int32Array::from(vec![1, 2, 3]);
         let name = StringArray::from(vec!["a", "b", "c"]);
         RecordBatch::try_new(schema, vec![Arc::new(id), Arc::new(name)]).unwrap()
+    }
+
+    #[test]
+    fn base_url_preserves_proxy_path() {
+        let config = crate::ChConfig::from_url("http://proxy:8080/clickhouse?database=system").unwrap();
+        let client = HttpClient::new(config).unwrap();
+        assert_eq!(client.base_url, "http://proxy:8080/clickhouse");
+    }
+
+    #[test]
+    fn base_url_root() {
+        let config = crate::ChConfig::from_url("http://localhost:8123").unwrap();
+        let client = HttpClient::new(config).unwrap();
+        assert_eq!(client.base_url, "http://localhost:8123/");
+    }
+
+    #[test]
+    fn build_url_passes_database_setting() {
+        let config = crate::ChConfig::from_url("http://localhost:8123/?database=system").unwrap();
+        let client = HttpClient::new(config).unwrap();
+        let url = client.build_url("SELECT 1", None).unwrap();
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("database").unwrap(), "system");
+        assert_eq!(pairs.get("query").unwrap(), "SELECT 1");
     }
 
     #[test]

@@ -39,7 +39,8 @@ client.execute("OPTIMIZE TABLE my_table").await?;
 use ch_arrow_http::ChConfig;
 
 let config = ChConfig::builder()
-    .url("https://user:pass@clickhouse.example.com:8443/mydb")
+    .url("https://user:pass@clickhouse.example.com:8443")
+    .settings(vec![("database".into(), "mydb".into())].into())
     .timeout_ms(60_000)
     .retry_max_retries(5)
     .build();
@@ -47,9 +48,14 @@ let config = ChConfig::builder()
 
 ### From URL
 
+The URL may include a non-root path when the ClickHouse endpoint sits behind a
+reverse proxy (e.g. `/clickhouse`). The path is passed through untouched — it
+is **not** interpreted as a database name. Select the database with the
+`database` query parameter, which is forwarded to ClickHouse as a setting:
+
 ```rust
 let config = ChConfig::from_url(
-    "http://admin:secret@localhost:8123/analytics?max_threads=4"
+    "http://admin:secret@proxy.example.com:80/clickhouse?database=analytics&max_threads=4"
 )?;
 ```
 
@@ -59,7 +65,8 @@ let config = ChConfig::from_url(
 url: http://localhost:8123
 username: default
 password: ""
-database: default
+settings:
+  database: default
 compression: lz4
 timeout_ms: 30000
 ```
