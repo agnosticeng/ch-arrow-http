@@ -71,7 +71,7 @@ async fn insert_many_two_batches() {
 
     let result = ctx
         .client
-        .query(format!("SELECT * FROM {} ORDER BY ts ", ctx.table_name))
+        .query_collect(format!("SELECT * FROM {} ORDER BY ts ", ctx.table_name))
         .await
         .unwrap();
 
@@ -120,7 +120,7 @@ async fn insert_many_single_batch() {
 
     let result = ctx
         .client
-        .query(format!("SELECT count(*) as cnt FROM {}", ctx.table_name))
+        .query_collect(format!("SELECT count(*) as cnt FROM {}", ctx.table_name))
         .await
         .unwrap();
 

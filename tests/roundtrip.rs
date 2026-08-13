@@ -51,7 +51,7 @@ async fn roundtrip_basic() {
 
     let result = ctx
         .client
-        .query(format!("SELECT * FROM {}", ctx.table_name))
+        .query_collect(format!("SELECT * FROM {}", ctx.table_name))
         .await
         .unwrap();
 
@@ -108,7 +108,7 @@ async fn roundtrip_nullable() {
 
     let result = ctx
         .client
-        .query(format!("SELECT * FROM {}", ctx.table_name))
+        .query_collect(format!("SELECT * FROM {}", ctx.table_name))
         .await
         .unwrap();
 

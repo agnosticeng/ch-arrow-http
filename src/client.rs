@@ -1,12 +1,17 @@
+use std::future::poll_fn;
 use std::hash::Hasher;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use arrow::ipc::reader::StreamReader;
-use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow::buffer::Buffer;
 use arrow::ipc::CompressionType;
+use arrow::ipc::reader::StreamDecoder;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow::record_batch::RecordBatch;
-use futures::stream::{self, Stream};
+use bytes::Bytes;
+use futures::stream::{self, Stream, StreamExt};
 use reqwest::StatusCode;
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::policies::ExponentialBackoff;
@@ -126,6 +131,15 @@ impl HttpClient {
     }
 
     fn build_url(&self, query: &str, query_id: Option<&str>) -> ChResult<url::Url> {
+        self.build_url_with_settings(query, query_id, &[])
+    }
+
+    fn build_url_with_settings(
+        &self,
+        query: &str,
+        query_id: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> ChResult<url::Url> {
         let mut url = url::Url::parse(&self.base_url)
             .map_err(|e| ChError::Config(format!("invalid base URL: {e}")))?;
 
@@ -138,7 +152,17 @@ impl HttpClient {
             for (key, value) in &self.config.settings {
                 pairs.append_pair(key, value);
             }
-            if !self.config.settings.0.contains_key("output_format_arrow_compression_method") {
+            for (key, value) in extra {
+                if !self.config.settings.0.contains_key(*key) {
+                    pairs.append_pair(key, value);
+                }
+            }
+            if !self
+                .config
+                .settings
+                .0
+                .contains_key("output_format_arrow_compression_method")
+            {
                 let value = match self.config.compression {
                     CompressionMethod::Lz4 => "lz4_frame",
                     CompressionMethod::Zstd => "zstd",
@@ -255,15 +279,28 @@ impl HttpClient {
         Ok(())
     }
 
-    /// Run a SELECT query and return the result as a single `RecordBatch`.
+    /// Run a SELECT query and stream the result as Arrow `RecordBatch` values.
     ///
-    /// ClickHouse returns data in Arrow IPC Stream format. Binary and
-    /// LargeBinary columns are automatically cast to Utf8 and
-    /// LargeList(Binary) to LargeList(Utf8) for convenience.
+    /// The query is sent immediately and the HTTP status is checked here; a
+    /// non-successful response (or network failure) is returned as an error.
+    /// On success a [`QueryCursor`] is returned that decodes the Arrow IPC
+    /// Stream batches lazily, one at a time, as they arrive over the wire.
+    ///
+    /// String columns are returned as Arrow `Utf8` (the `String` type) by
+    /// sending `output_format_arrow_string_as_string=1` unless it is overridden
+    /// via the configured settings. On servers that ignore this setting they
+    /// arrive as `Binary`.
+    ///
+    /// A result set with zero rows is a valid empty stream: the cursor yields
+    /// no batches and does not error.
     ///
     /// No `query_id` is sent — reads are inherently idempotent.
-    pub async fn query(&self, query: String) -> ChResult<RecordBatch> {
-        let url = self.build_url(&query, None)?;
+    pub async fn query(&self, query: String) -> ChResult<QueryCursor> {
+        let url = self.build_url_with_settings(
+            &query,
+            None,
+            &[("output_format_arrow_string_as_string", "1")],
+        )?;
 
         let response = self
             .inner
@@ -280,9 +317,158 @@ impl HttpClient {
             return Err(ChError::ClickHouse(format!("HTTP {status}: {text}")));
         }
 
-        let body = response.bytes().await?;
-        let batch = deserialize_stream(&body)?;
-        cast_binary_to_string(&batch)
+        Ok(QueryCursor {
+            buffer: Buffer::default(),
+            decoder: StreamDecoder::new(),
+            chunks: Box::pin(response.bytes_stream()),
+            done: false,
+        })
+    }
+
+    /// Run a SELECT query and return the result as a single `RecordBatch`.
+    ///
+    /// This is a convenience wrapper around [`Self::query`] that collects all
+    /// batches into one. A result set with zero rows returns a zero-row
+    /// `RecordBatch` (with the result schema, when known) instead of an error.
+    ///
+    /// No `query_id` is sent — reads are inherently idempotent.
+    pub async fn query_collect(&self, query: String) -> ChResult<RecordBatch> {
+        self.query(query).await?.collect_merged().await
+    }
+}
+
+/// Cursor over the result batches of a [`HttpClient::query`] call.
+///
+/// Decodes Arrow IPC Stream batches lazily as they arrive over the HTTP
+/// connection. The cursor also implements [`Stream`] with
+/// `Item = ChResult<RecordBatch>`, so it can be consumed with `next().await`
+/// or composed with `StreamExt` combinators.
+#[must_use = "poll the cursor (or call `next()`) to decode the result batches"]
+pub struct QueryCursor {
+    /// Leftover bytes from the last chunk that were not consumed by the decoder.
+    buffer: Buffer,
+    /// Incremental Arrow IPC Stream decoder.
+    decoder: StreamDecoder,
+    /// Remaining bytes of the HTTP response body.
+    chunks: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    /// Whether the cursor is exhausted (also latched after an error).
+    done: bool,
+}
+
+impl QueryCursor {
+    /// Return the response schema, if it is available.
+    ///
+    /// The schema arrives in the first bytes of the response body, so it is
+    /// `None` until the first call to [`Self::next`] (or until the stream is
+    /// polled) has decoded it. Returns `None` if the query produced no result
+    /// set at all.
+    pub fn schema(&self) -> Option<arrow_schema::SchemaRef> {
+        self.decoder.schema()
+    }
+
+    /// Read the next batch of records. Cancel-safe.
+    pub async fn next(&mut self) -> ChResult<Option<RecordBatch>> {
+        match poll_fn(|cx| self.poll_next_unpin(cx)).await {
+            Some(Ok(batch)) => Ok(Some(batch)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        }
+    }
+
+    /// Collect the full response into a vector of [`RecordBatch`] values.
+    ///
+    /// # Note: Not Cancel-Safe
+    /// Cancelling the `Future` created by this method will discard any batches
+    /// that have already been read.
+    pub async fn collect(&mut self) -> ChResult<Vec<RecordBatch>> {
+        let mut out = Vec::new();
+        while let Some(batch) = self.next().await? {
+            out.push(batch);
+        }
+        Ok(out)
+    }
+
+    /// Collect the full response and merge it into a single [`RecordBatch`].
+    ///
+    /// This copies the whole dataset into a new allocation, so it is less
+    /// efficient than [`Self::collect`] when the result is large.
+    ///
+    /// An empty result set yields a zero-row `RecordBatch` carrying the
+    /// response schema (or an empty schema if none was received).
+    ///
+    /// # Note: Not Cancel-Safe
+    /// Cancelling the `Future` created by this method will discard any batches
+    /// that have already been read.
+    pub async fn collect_merged(&mut self) -> ChResult<RecordBatch> {
+        let batches = self.collect().await?;
+
+        if batches.is_empty() {
+            let schema = self
+                .schema()
+                .unwrap_or_else(|| Arc::new(arrow_schema::Schema::empty()));
+            return Ok(RecordBatch::new_empty(schema));
+        }
+
+        if batches.len() == 1 {
+            return Ok(batches.into_iter().next().unwrap());
+        }
+
+        let schema = batches[0].schema();
+        arrow::compute::concat_batches(&schema, &batches).map_err(ChError::Arrow)
+    }
+}
+
+impl Stream for QueryCursor {
+    type Item = ChResult<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+
+        if this.done {
+            return Poll::Ready(None);
+        }
+
+        loop {
+            if this.buffer.is_empty() {
+                match ready!(this.chunks.as_mut().poll_next(cx)) {
+                    Some(Ok(bytes)) => {
+                        this.buffer = Buffer::from(bytes);
+                        continue;
+                    }
+                    Some(Err(e)) => {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(ChError::Http(e))));
+                    }
+                    None => {
+                        let res = this.decoder.finish();
+                        this.done = true;
+                        return match res {
+                            Ok(()) => Poll::Ready(None),
+                            Err(e) => Poll::Ready(Some(Err(ChError::Arrow(e)))),
+                        };
+                    }
+                }
+            }
+
+            match this.decoder.decode(&mut this.buffer) {
+                Ok(Some(batch)) => return Poll::Ready(Some(Ok(batch))),
+                Ok(None) => continue,
+                Err(e) => {
+                    this.done = true;
+                    return Poll::Ready(Some(Err(ChError::Arrow(e))));
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for QueryCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryCursor")
+            .field("buffer", &self.buffer)
+            .field("decoder", &self.decoder)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
     }
 }
 
@@ -319,91 +505,22 @@ fn serialize_batches(batches: &[RecordBatch], compression: CompressionMethod) ->
     Ok(buf)
 }
 
-fn deserialize_stream(data: &[u8]) -> ChResult<RecordBatch> {
-    let reader = StreamReader::try_new(data, None)?;
-    let batches: Vec<RecordBatch> = reader.collect::<Result<Vec<_>, _>>()?;
+#[cfg(test)]
+fn decode_ipc(data: &[u8]) -> ChResult<Vec<RecordBatch>> {
+    let mut decoder = StreamDecoder::new();
+    let mut buffer = Buffer::from(data);
+    let mut batches = Vec::new();
 
-    if batches.is_empty() {
-        return Err(ChError::ClickHouse("query returned no batches".to_string()));
-    }
-
-    if batches.len() == 1 {
-        return Ok(batches.into_iter().next().unwrap());
-    }
-
-    let schema = batches[0].schema();
-    arrow::compute::concat_batches(&schema, &batches).map_err(ChError::Arrow)
-}
-
-/// Cast Binary and LargeBinary columns to Utf8 / LargeList(Utf8).
-///
-/// ClickHouse returns String columns as Binary over the Arrow wire format.
-/// This function casts them back to the more ergonomic Utf8 type so that
-/// downstream code can work with `&str` instead of `&[u8]`.
-pub fn cast_binary_to_string(batch: &RecordBatch) -> ChResult<RecordBatch> {
-    let schema = batch.schema();
-    let mut new_columns = Vec::with_capacity(batch.num_columns());
-    let mut new_fields = Vec::with_capacity(batch.num_columns());
-
-    for (i, field) in schema.fields().iter().enumerate() {
-        let col = batch.column(i);
-        let (casted_col, casted_field) = cast_field_to_string(col, field)?;
-        new_columns.push(casted_col);
-        new_fields.push(casted_field);
-    }
-
-    let new_schema = arrow_schema::Schema::new(new_fields);
-    Ok(RecordBatch::try_new(Arc::new(new_schema), new_columns)?)
-}
-
-fn cast_field_to_string(
-    col: &arrow::array::ArrayRef,
-    field: &arrow_schema::FieldRef,
-) -> ChResult<(arrow::array::ArrayRef, arrow_schema::FieldRef)> {
-    match field.data_type() {
-        arrow_schema::DataType::Binary => {
-            let casted = arrow::compute::kernels::cast::cast(col, &arrow_schema::DataType::Utf8)?;
-            let new_field = arrow_schema::Field::new(
-                field.name(),
-                arrow_schema::DataType::Utf8,
-                field.is_nullable(),
-            );
-            Ok((casted, Arc::new(new_field)))
+    loop {
+        match decoder.decode(&mut buffer) {
+            Ok(Some(batch)) => batches.push(batch),
+            Ok(None) => break,
+            Err(e) => return Err(ChError::Arrow(e)),
         }
-        arrow_schema::DataType::List(inner)
-            if inner.data_type() == &arrow_schema::DataType::Binary =>
-        {
-            let inner_utf8 =
-                arrow_schema::Field::new("item", arrow_schema::DataType::Utf8, inner.is_nullable());
-            let casted = arrow::compute::kernels::cast::cast(
-                col,
-                &arrow_schema::DataType::List(Arc::new(inner_utf8.clone())),
-            )?;
-            let new_field = arrow_schema::Field::new(
-                field.name(),
-                arrow_schema::DataType::List(Arc::new(inner_utf8)),
-                field.is_nullable(),
-            );
-            Ok((casted, Arc::new(new_field)))
-        }
-        arrow_schema::DataType::LargeList(inner)
-            if inner.data_type() == &arrow_schema::DataType::Binary =>
-        {
-            let inner_utf8 =
-                arrow_schema::Field::new("item", arrow_schema::DataType::Utf8, inner.is_nullable());
-            let casted = arrow::compute::kernels::cast::cast(
-                col,
-                &arrow_schema::DataType::LargeList(Arc::new(inner_utf8.clone())),
-            )?;
-            let new_field = arrow_schema::Field::new(
-                field.name(),
-                arrow_schema::DataType::LargeList(Arc::new(inner_utf8)),
-                field.is_nullable(),
-            );
-            Ok((casted, Arc::new(new_field)))
-        }
-        _ => Ok((col.clone(), field.clone())),
     }
+
+    decoder.finish()?;
+    Ok(batches)
 }
 
 async fn check_response(response: reqwest::Response) -> ChResult<()> {
@@ -444,7 +561,8 @@ mod tests {
 
     #[test]
     fn base_url_preserves_proxy_path() {
-        let config = crate::ChConfig::from_url("http://proxy:8080/clickhouse?database=system").unwrap();
+        let config =
+            crate::ChConfig::from_url("http://proxy:8080/clickhouse?database=system").unwrap();
         let client = HttpClient::new(config).unwrap();
         assert_eq!(client.base_url, "http://proxy:8080/clickhouse");
     }
@@ -467,11 +585,44 @@ mod tests {
     }
 
     #[test]
+    fn query_url_defaults_string_as_string() {
+        let config = crate::ChConfig::from_url("http://localhost:8123").unwrap();
+        let client = HttpClient::new(config).unwrap();
+        let url = client
+            .build_url_with_settings("SELECT 1", None, &[("output_format_arrow_string_as_string", "1")])
+            .unwrap();
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs.get("output_format_arrow_string_as_string").unwrap(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn query_url_respects_user_string_setting() {
+        let config = crate::ChConfig::from_url(
+            "http://localhost:8123/?output_format_arrow_string_as_string=0",
+        )
+        .unwrap();
+        let client = HttpClient::new(config).unwrap();
+        let url = client
+            .build_url_with_settings("SELECT 1", None, &[("output_format_arrow_string_as_string", "1")])
+            .unwrap();
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs.get("output_format_arrow_string_as_string").unwrap(),
+            "0"
+        );
+    }
+
+    #[test]
     fn serialize_deserialize_roundtrip() {
         let batch = test_batch();
         // Without compression
         let bytes = serialize_batch(&batch, CompressionMethod::None).unwrap();
-        let deserialized = deserialize_stream(&bytes).unwrap();
+        let batches = decode_ipc(&bytes).unwrap();
+        assert_eq!(batches.len(), 1);
+        let deserialized = &batches[0];
         assert_eq!(deserialized.num_rows(), 3);
         assert_eq!(deserialized.num_columns(), 2);
 
@@ -487,7 +638,9 @@ mod tests {
     fn serialize_deserialize_roundtrip_lz4() {
         let batch = test_batch();
         let bytes = serialize_batch(&batch, CompressionMethod::Lz4).unwrap();
-        let deserialized = deserialize_stream(&bytes).unwrap();
+        let batches = decode_ipc(&bytes).unwrap();
+        assert_eq!(batches.len(), 1);
+        let deserialized = &batches[0];
         assert_eq!(deserialized.num_rows(), 3);
         assert_eq!(deserialized.num_columns(), 2);
 
@@ -503,7 +656,9 @@ mod tests {
     fn serialize_deserialize_roundtrip_zstd() {
         let batch = test_batch();
         let bytes = serialize_batch(&batch, CompressionMethod::Zstd).unwrap();
-        let deserialized = deserialize_stream(&bytes).unwrap();
+        let batches = decode_ipc(&bytes).unwrap();
+        assert_eq!(batches.len(), 1);
+        let deserialized = &batches[0];
         assert_eq!(deserialized.num_rows(), 3);
         assert_eq!(deserialized.num_columns(), 2);
     }
@@ -513,9 +668,12 @@ mod tests {
         let batch = test_batch();
         let uncompressed = serialize_batch(&batch, CompressionMethod::None).unwrap();
         let compressed = serialize_batch(&batch, CompressionMethod::Lz4).unwrap();
-        assert!(compressed.len() <= uncompressed.len() + 64,
+        assert!(
+            compressed.len() <= uncompressed.len() + 64,
             "compressed payload ({} bytes) should not be significantly larger than uncompressed ({} bytes)",
-            compressed.len(), uncompressed.len());
+            compressed.len(),
+            uncompressed.len()
+        );
     }
 
     #[test]
@@ -523,8 +681,9 @@ mod tests {
         let batch = test_batch();
         let batches = vec![batch.clone(), batch.clone()];
         let bytes = serialize_batches(&batches, CompressionMethod::None).unwrap();
-        let deserialized = deserialize_stream(&bytes).unwrap();
-        assert_eq!(deserialized.num_rows(), 6);
+        let deserialized = decode_ipc(&bytes).unwrap();
+        assert_eq!(deserialized.len(), 2);
+        assert_eq!(deserialized.iter().map(|b| b.num_rows()).sum::<usize>(), 6);
     }
 
     #[test]
@@ -534,8 +693,8 @@ mod tests {
     }
 
     #[test]
-    fn deserialize_empty_stream() {
-        let result = deserialize_stream(&[]);
-        assert!(result.is_err());
+    fn decode_ipc_empty_stream() {
+        let batches = decode_ipc(&[]).unwrap();
+        assert!(batches.is_empty());
     }
 }

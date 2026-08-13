@@ -43,7 +43,7 @@ async fn type_integers() {
 
     let result = ctx
         .client
-        .query(format!("SELECT * FROM {}", ctx.table_name))
+        .query_collect(format!("SELECT * FROM {}", ctx.table_name))
         .await
         .unwrap();
 
@@ -81,7 +81,7 @@ async fn type_floats() {
 
     let result = ctx
         .client
-        .query(format!("SELECT * FROM {}", ctx.table_name))
+        .query_collect(format!("SELECT * FROM {}", ctx.table_name))
         .await
         .unwrap();
 
@@ -119,7 +119,7 @@ async fn type_strings() {
 
     let result = ctx
         .client
-        .query(format!("SELECT * FROM {}", ctx.table_name))
+        .query_collect(format!("SELECT * FROM {}", ctx.table_name))
         .await
         .unwrap();
 
@@ -163,7 +163,7 @@ async fn type_arrays() {
 
     let result = ctx
         .client
-        .query(format!("SELECT * FROM {}", ctx.table_name))
+        .query_collect(format!("SELECT * FROM {}", ctx.table_name))
         .await
         .unwrap();
 

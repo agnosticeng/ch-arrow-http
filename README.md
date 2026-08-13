@@ -22,8 +22,14 @@ while let Some(result) = stream.next().await {
     result?;
 }
 
-// Query — returns a single RecordBatch
-let result = client.query("SELECT * FROM my_table").await?;
+// Query — stream the result batch-by-batch
+let mut cursor = client.query("SELECT * FROM my_table").await?;
+while let Some(batch) = cursor.next().await? {
+    println!("batch with {} rows", batch.num_rows());
+}
+
+// Or collect into a single RecordBatch
+let result = client.query_collect("SELECT * FROM my_table").await?;
 
 // Execute — DDL or INSERT without return data
 client.execute("OPTIMIZE TABLE my_table").await?;
@@ -121,7 +127,10 @@ The format is always specified via the `X-ClickHouse-Format` header, never embed
 | `client.insert(query, batch)` | `Stream<Item=ChResult<()>>` | Insert a single batch (idempotent) |
 | `client.insert_many(query, batches)` | `Stream<Item=ChResult<()>>` | Insert multiple batches (idempotent) |
 | `client.execute(query)` | `ChResult<()>` | Execute DDL/INSERT (idempotent) |
-| `client.query(query)` | `ChResult<RecordBatch>` | SELECT query, returns ArrowStream |
+| `client.query(query)` | `ChResult<QueryCursor>` | SELECT query, streams Arrow `RecordBatch` values |
+| `client.query_collect(query)` | `ChResult<RecordBatch>` | SELECT query, collected into a single `RecordBatch` |
+
+`QueryCursor` decodes batches lazily as they arrive and also implements `futures::Stream<Item = ChResult<RecordBatch>>`. A result set with zero rows is a valid empty stream — it does **not** error. An empty `query_collect` result returns a zero-row `RecordBatch` carrying the result schema.
 
 ## Integration tests
 

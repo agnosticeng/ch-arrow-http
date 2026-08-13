@@ -39,8 +39,15 @@
 //!     result?;
 //! }
 //!
-//! // Query data
-//! let result = client.query("SELECT * FROM my_table".into()).await?;
+//! // Stream query results batch-by-batch
+//! let mut cursor = client.query("SELECT * FROM my_table".into()).await?;
+//! let mut total_rows = 0usize;
+//! while let Some(batch) = cursor.next().await? {
+//!     total_rows += batch.num_rows();
+//! }
+//!
+//! // Or collect into a single batch
+//! let result = client.query_collect("SELECT * FROM my_table".into()).await?;
 //! println!("{} rows", result.num_rows());
 //! # Ok(())
 //! # }
@@ -52,7 +59,7 @@ mod error;
 mod types;
 
 pub use client::HttpClient;
-pub use client::cast_binary_to_string;
+pub use client::QueryCursor;
 pub use config::ChConfig;
 pub use error::{ChError, ChResult};
 pub use types::{ChSettings, CompressionMethod};

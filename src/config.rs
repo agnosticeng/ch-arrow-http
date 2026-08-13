@@ -42,16 +42,16 @@ pub struct ChConfig {
     #[serde(default)]
     pub settings: ChSettings,
 
-/// Compression method for data transfer.
-///
-/// Used to compress Arrow IPC payloads sent to ClickHouse (INSERT) and to
-/// tell ClickHouse to compress query responses. Defaults to [`Lz4`], which
-/// maps to the Arrow IPC `LZ4_FRAME` codec — matching ClickHouse's default.
-///
-/// See [`CompressionMethod`](crate::types::CompressionMethod) for available options.
-#[builder(default)]
-#[serde(default)]
-pub compression: crate::types::CompressionMethod,
+    /// Compression method for data transfer.
+    ///
+    /// Used to compress Arrow IPC payloads sent to ClickHouse (INSERT) and to
+    /// tell ClickHouse to compress query responses. Defaults to [`Lz4`], which
+    /// maps to the Arrow IPC `LZ4_FRAME` codec — matching ClickHouse's default.
+    ///
+    /// See [`CompressionMethod`](crate::types::CompressionMethod) for available options.
+    #[builder(default)]
+    #[serde(default)]
+    pub compression: crate::types::CompressionMethod,
 
     /// HTTP request timeout in milliseconds.
     #[builder(default = DEFAULT_TIMEOUT_MS)]

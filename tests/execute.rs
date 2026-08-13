@@ -33,7 +33,7 @@ async fn execute_insert_no_return() {
 
     let result = ctx
         .client
-        .query(format!("SELECT count(*) as cnt FROM {}", ctx.table_name))
+        .query_collect(format!("SELECT count(*) as cnt FROM {}", ctx.table_name))
         .await
         .unwrap();
 
