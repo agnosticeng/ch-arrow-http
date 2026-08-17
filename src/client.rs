@@ -94,7 +94,7 @@ impl HttpClient {
         let scheme = u.scheme();
         let host = u.host_str().unwrap_or("localhost");
         let port = u.port().unwrap_or(match scheme {
-            "https" => 8443,
+            "https" => 443,
             _ => 8123,
         });
         let path = u.path();
@@ -572,6 +572,27 @@ mod tests {
         let config = crate::ChConfig::from_url("http://localhost:8123").unwrap();
         let client = HttpClient::new(config).unwrap();
         assert_eq!(client.base_url, "http://localhost:8123/");
+    }
+
+    #[test]
+    fn base_url_https_defaults_to_443() {
+        let config = crate::ChConfig::from_url("https://localhost").unwrap();
+        let client = HttpClient::new(config).unwrap();
+        assert_eq!(client.base_url, "https://localhost:443/");
+    }
+
+    #[test]
+    fn base_url_http_defaults_to_8123() {
+        let config = crate::ChConfig::from_url("http://localhost").unwrap();
+        let client = HttpClient::new(config).unwrap();
+        assert_eq!(client.base_url, "http://localhost:8123/");
+    }
+
+    #[test]
+    fn base_url_https_explicit_port_is_preserved() {
+        let config = crate::ChConfig::from_url("https://localhost:443").unwrap();
+        let client = HttpClient::new(config).unwrap();
+        assert_eq!(client.base_url, "https://localhost:443/");
     }
 
     #[test]
