@@ -610,7 +610,11 @@ mod tests {
         let config = crate::ChConfig::from_url("http://localhost:8123").unwrap();
         let client = HttpClient::new(config).unwrap();
         let url = client
-            .build_url_with_settings("SELECT 1", None, &[("output_format_arrow_string_as_string", "1")])
+            .build_url_with_settings(
+                "SELECT 1",
+                None,
+                &[("output_format_arrow_string_as_string", "1")],
+            )
             .unwrap();
         let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(
@@ -627,7 +631,11 @@ mod tests {
         .unwrap();
         let client = HttpClient::new(config).unwrap();
         let url = client
-            .build_url_with_settings("SELECT 1", None, &[("output_format_arrow_string_as_string", "1")])
+            .build_url_with_settings(
+                "SELECT 1",
+                None,
+                &[("output_format_arrow_string_as_string", "1")],
+            )
             .unwrap();
         let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(
